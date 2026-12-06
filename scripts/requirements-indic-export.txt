@@ -1,0 +1,11 @@
+# Pinned Python dependencies for independent AI4Bharat IndicConformer 600M
+# MatMul-only INT8 ONNX export and ONNX Runtime 1.20.0 validation.
+#
+# Target environment: GitHub Actions public-repository `ubuntu-latest`
+# (Linux x86_64, 4 vCPU, 16 GB RAM, >= 10 GB free SSD).
+
+huggingface_hub==0.25.2
+onnx==1.16.2
+onnxruntime==1.20.0
+numpy==1.26.4
+protobuf==4.25.5
