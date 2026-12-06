@@ -1,0 +1,268 @@
+name: Export IndicConformer 600M MatMul-Only INT8 Model
+
+# Manual-only workflow (workflow_dispatch).
+# NEVER runs automatically on push or pull_request to avoid large model downloads
+# and unauthorized HuggingFace access.
+#
+# RUNNER REQUIREMENTS (STRICT — NO BYPASS):
+# - Linux x86_64 runner with >= 15,000 MiB RAM (16 GB+ class) and >= 10 GB free disk.
+# - Do NOT assume standard `ubuntu-latest` satisfies >= 16 GB RAM on private/standard runners.
+# - Default targets a self-hosted 16 GB+ Linux x64 runner: ["self-hosted", "linux", "x64", "16gb-ram"]
+# - For GitHub-hosted larger runners (16 GB+ RAM), pass the quoted single label, e.g. "ubuntu-latest-4-cores".
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_revision:
+        description: "Pinned upstream HuggingFace commit SHA for ai4bharat/indic-conformer-600m-multilingual"
+        required: true
+        default: "2a77d305038dfc502fd9464e7d028b90381976cb"
+        type: string
+      pack_version:
+        description: "Versioned artifact release tag (e.g. 2.0.0)"
+        required: true
+        default: "2.0.0"
+        type: string
+      runner_runs_on_json:
+        description: 'JSON runner spec (>=16 GB Linux x64): self-hosted ["self-hosted","linux","x64","16gb-ram"] or larger GitHub runner "ubuntu-latest-4-cores"'
+        required: true
+        default: '["ubuntu-latest"]'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indic-conformer-export-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  export-and-verify-indic-conformer:
+    name: Export & Validate MatMul-Only INT8 Pack
+    runs-on: ${{ fromJSON(inputs.runner_runs_on_json) }}
+    timeout-minutes: 90
+
+    env:
+      PACK_VERSION: ${{ inputs.pack_version }}
+      UPSTREAM_REVISION: ${{ inputs.upstream_revision }}
+      OUT_DIR: release/indic-conformer-600m-int8/v${{ inputs.pack_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight verify runner architecture, RAM (>=15,000 MiB), disk (>=10 GB), inputs, and HF_TOKEN
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # 1. Validate pack_version format (prevent malformed paths / artifact names)
+          if ! [[ "${PACK_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)*$ ]]; then
+            echo "::error::FAILED: pack_version '${PACK_VERSION}' must follow semantic versioning (e.g. 2.0.0)."
+            exit 1
+          fi
+
+          # 2. Validate pinned upstream commit SHA format (40-hex commit SHA)
+          if ! [[ "${UPSTREAM_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::FAILED: upstream_revision must be a pinned 40-character lowercase hex commit SHA."
+            exit 1
+          fi
+
+          # 3. Architecture check (Linux x86_64)
+          ARCH="$(uname -m)"
+          echo "Runner architecture: ${ARCH}"
+          if [ "${ARCH}" != "x86_64" ]; then
+            echo "::error::FAILED: Expected Linux x86_64 runner, got '${ARCH}'. Select a 16 GB+ Linux x86_64 larger runner or self-hosted runner labeled [\"self-hosted\",\"linux\",\"x64\",\"16gb-ram\"]."
+            exit 1
+          fi
+
+          # 4. Strict RAM check (>= 15,000 MiB / 16 GB+ class; NO fallback or bypass)
+          MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+          MEM_MIB="$((MEM_KB / 1024))"
+          echo "Runner MemTotal: ${MEM_MIB} MiB (required >= 15000 MiB)"
+          if [ "${MEM_MIB}" -lt 15000 ]; then
+            echo "::error::BLOCKED: Insufficient runner RAM (${MEM_MIB} MiB < 15,000 MiB required). Standard 7 GB ubuntu-latest runners cannot quantize IndicConformer 600M FP32 safely. Re-run with a 16 GB+ GitHub larger runner (e.g. \"ubuntu-latest-4-cores\") or a self-hosted Linux x64 runner labeled [\"self-hosted\",\"linux\",\"x64\",\"16gb-ram\"]. No RAM bypass is permitted."
+            exit 1
+          fi
+
+          # 5. Strict free disk check (>= 10 GB on workspace and RUNNER_TEMP for FP32 cache + INT8 output)
+          WS_FREE_GB="$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')"
+          TMP_FREE_GB="$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')"
+          echo "Runner free disk: workspace=${WS_FREE_GB} GB, runner_temp=${TMP_FREE_GB} GB (required >= 10 GB each)"
+          if [ "${WS_FREE_GB}" -lt 10 ] || [ "${TMP_FREE_GB}" -lt 10 ]; then
+            echo "::error::BLOCKED: Insufficient free disk space (workspace=${WS_FREE_GB} GB, runner_temp=${TMP_FREE_GB} GB; >= 10 GB required for FP32 download cache + MatMul-only INT8 output). Provision a runner with >= 10 GB free disk."
+            exit 1
+          fi
+
+          # 6. Secret presence check (NEVER print, echo, or persist HF_TOKEN value)
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "::error::BLOCKED: GitHub Actions repository/environment secret HF_TOKEN is not configured. Add a read-only HuggingFace token (with accepted terms for ai4bharat/indic-conformer-600m-multilingual) under GitHub Settings -> Secrets and variables -> Actions -> HF_TOKEN. Never paste tokens into source code or chat."
+            exit 2
+          fi
+          echo "Secret presence check: VERIFIED (masked)"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pinned export dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          pip install --no-cache-dir -r scripts/requirements-indic-export.txt
+          python3 -c "import onnx, onnxruntime, huggingface_hub, numpy; print('Dependencies ready: onnx=' + onnx.__version__ + ', onnxruntime=' + onnxruntime.__version__)"
+
+      - name: Export IndicConformer 600M MatMul-Only INT8 ONNX Pack
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${OUT_DIR}"
+          # Intentionally omit --base-url so NO CDN URL is invented before first-party hosting is provisioned.
+          python3 scripts/export_indic_conformer_matmul_int8.py \
+            --out-dir "${OUT_DIR}" \
+            --revision "${UPSTREAM_REVISION}" \
+            --pack-version "${PACK_VERSION}" \
+            --cache-dir "${RUNNER_TEMP}/hf_indic_cache"
+
+      - name: Independent artifact, real-model size, graph, ORT 1.20.0, and SHA-256 verification
+        run: |
+          set -euo pipefail
+          python3 - "${OUT_DIR}" "${PACK_VERSION}" "${UPSTREAM_REVISION}" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1]).resolve()
+          expected_version = sys.argv[2]
+          expected_revision = sys.argv[3]
+
+          required_all_7 = [
+              "encoder.onnx",
+              "ctc_decoder.onnx",
+              "vocab.json",
+              "language_masks.json",
+              "config.json",
+              "LICENSE_AND_ATTRIBUTION.txt",
+              "pack_release_manifest.json",
+          ]
+          missing = [name for name in required_all_7 if not (out_dir / name).is_file() or (out_dir / name).stat().st_size == 0]
+          if missing:
+              raise SystemExit(f"FAILED: Missing or empty release artifacts: {missing}")
+
+          manifest = json.loads((out_dir / "pack_release_manifest.json").read_text(encoding="utf-8"))
+          if manifest.get("packId") != "indic-conformer-600m-int8":
+              raise SystemExit(f"FAILED: Unexpected packId={manifest.get('packId')}")
+          if manifest.get("version") != expected_version:
+              raise SystemExit(f"FAILED: Manifest version mismatch: manifest={manifest.get('version')}, expected={expected_version}")
+          if manifest.get("upstreamRepo") != "ai4bharat/indic-conformer-600m-multilingual":
+              raise SystemExit(f"FAILED: Unexpected upstreamRepo={manifest.get('upstreamRepo')}")
+          if manifest.get("upstreamRevision") != expected_revision:
+              raise SystemExit(f"FAILED: Upstream revision mismatch: manifest={manifest.get('upstreamRevision')}, expected={expected_revision}")
+          if manifest.get("upstreamLicense") != "MIT":
+              raise SystemExit(f"FAILED: Unexpected upstreamLicense={manifest.get('upstreamLicense')} (expected MIT)")
+          if manifest.get("attributionFile") != "LICENSE_AND_ATTRIBUTION.txt":
+              raise SystemExit(f"FAILED: Unexpected attributionFile={manifest.get('attributionFile')}")
+
+          # Anti-synthetic guard: real 600M MatMul-only INT8 encoder & FP32 CTC decoder are tens/hundreds of MB
+          enc_size = (out_dir / "encoder.onnx").stat().st_size
+          dec_size = (out_dir / "ctc_decoder.onnx").stat().st_size
+          if enc_size < 50_000_000:
+              raise SystemExit(f"FAILED: encoder.onnx ({enc_size} bytes) is below 50 MB minimum; synthetic test graphs are prohibited.")
+          if dec_size < 10_000_000:
+              raise SystemExit(f"FAILED: ctc_decoder.onnx ({dec_size} bytes) is below 10 MB minimum; synthetic test graphs are prohibited.")
+
+          enc_audit = manifest["graphAudit"]["encoder"]
+          dec_audit = manifest["graphAudit"]["ctcDecoder"]
+          ort_audit = manifest["onnxRuntimeAudit"]
+          tok_audit = manifest["tokenizerAudit"]
+
+          if enc_audit["convIntegerNodes"] != 0 or dec_audit["convIntegerNodes"] != 0:
+              raise SystemExit("FAILED: ConvInteger operator detected in exported graph.")
+          if enc_audit["matMulIntegerNodes"] <= 0:
+              raise SystemExit("FAILED: Expected MatMulInteger nodes > 0 in quantized encoder.onnx.")
+          if enc_audit["checkerStatus"] != "PASSED" or dec_audit["checkerStatus"] != "PASSED":
+              raise SystemExit("FAILED: onnx.checker did not report PASSED.")
+          if ort_audit["onnxruntimeVersion"] != "1.20.0":
+              raise SystemExit(f"FAILED: Expected ORT 1.20.0 validation, got {ort_audit['onnxruntimeVersion']}.")
+          if ort_audit.get("executionProvider") != "CPUExecutionProvider":
+              raise SystemExit(f"FAILED: Unexpected executionProvider={ort_audit.get('executionProvider')}.")
+          if not {"audio_signal", "length"}.issubset(set(ort_audit.get("encoderInputs", []))):
+              raise SystemExit(f"FAILED: Missing expected encoder inputs: {ort_audit.get('encoderInputs')}")
+          if not {"outputs", "encoded_lengths"}.issubset(set(ort_audit.get("encoderOutputs", []))):
+              raise SystemExit(f"FAILED: Missing expected encoder outputs: {ort_audit.get('encoderOutputs')}")
+          if "encoder_output" not in ort_audit.get("decoderInputs", []) or "logprobs" not in ort_audit.get("decoderOutputs", []):
+              raise SystemExit("FAILED: Missing expected CTC decoder tensor signatures.")
+          if len(ort_audit["dynamicSequenceTests"]) < 4:
+              raise SystemExit("FAILED: Expected at least 4 dynamic sequence length tests.")
+          if int(tok_audit.get("blankId", -1)) != 256:
+              raise SystemExit(f"FAILED: Expected tokenizer BLANK_ID=256, got {tok_audit.get('blankId')}.")
+          if not tok_audit.get("all22Present") or int(tok_audit.get("supportedLanguageCount", 0)) < 22:
+              raise SystemExit(f"FAILED: Expected all 22 real Indic languages in tokenizerAudit; got {tok_audit.get('supportedLanguageCount')}.")
+          for lang in ("hi", "bn", "ur", "as"):
+              if lang not in tok_audit["languages"]:
+                  raise SystemExit(f"FAILED: Missing priority Indic language '{lang}' in tokenizerAudit.")
+
+          # Verify manifest lists all 5 core model/tokenizer files (no duplicates), exact byte sizes, totalBytes, SHA-256 digests, and NO invented CDN URL
+          expected_core_5 = {"encoder.onnx", "ctc_decoder.onnx", "vocab.json", "language_masks.json", "config.json"}
+          manifest_files = manifest["files"]
+          if len(manifest_files) != len(expected_core_5):
+              raise SystemExit(f"FAILED: Expected exactly {len(expected_core_5)} core file entries in manifest, got {len(manifest_files)}")
+          seen_core = set()
+          computed_total_bytes = 0
+          for entry in manifest_files:
+              rel = entry["relativePath"]
+              if rel not in expected_core_5 or rel in seen_core:
+                  raise SystemExit(f"FAILED: Unexpected or duplicate relativePath '{rel}' in manifest.")
+              seen_core.add(rel)
+              fpath = out_dir / rel
+              actual_bytes = fpath.stat().st_size
+              computed_total_bytes += actual_bytes
+              if actual_bytes != entry["expectedBytes"]:
+                  raise SystemExit(f"FAILED: Size mismatch for {rel}: actual={actual_bytes}, manifest={entry['expectedBytes']}")
+              h = hashlib.sha256()
+              with fpath.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              actual_sha = h.hexdigest()
+              if actual_sha != entry["sha256"]:
+                  raise SystemExit(f"FAILED: SHA-256 mismatch for {rel}")
+              if entry.get("downloadUrl") is not None:
+                  raise SystemExit(f"FAILED: Unexpected downloadUrl populated before CDN provisioning for {rel}")
+
+          if seen_core != expected_core_5:
+              raise SystemExit(f"FAILED: Manifest core file list mismatch: seen={sorted(seen_core)}, expected={sorted(expected_core_5)}")
+          if manifest.get("totalBytes") != computed_total_bytes:
+              raise SystemExit(f"FAILED: Manifest totalBytes mismatch: manifest={manifest.get('totalBytes')}, computed={computed_total_bytes}")
+
+          print(
+              f"VERIFIED: All 7 artifacts present (version={expected_version}), 0 ConvInteger nodes, "
+              f"{enc_audit['matMulIntegerNodes']} MatMulInteger nodes, ORT {ort_audit['onnxruntimeVersion']}, "
+              f"{tok_audit['supportedLanguageCount']} languages, totalBytes={manifest['totalBytes']}, downloadUrl=null."
+          )
+          PY
+
+      
+
+      
+
+      - name: Clean temporary HuggingFace FP32 download cache
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/hf_indic_cache"
+
+      - name: Upload versioned IndicConformer release artifacts (staging only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: indic-conformer-600m-int8-v${{ inputs.pack_version }}
+          path: |
+            ${{ env.OUT_DIR }}/encoder.onnx
+            ${{ env.OUT_DIR }}/ctc_decoder.onnx
+            ${{ env.OUT_DIR }}/vocab.json
+            ${{ env.OUT_DIR }}/language_masks.json
+            ${{ env.OUT_DIR }}/config.json
+            ${{ env.OUT_DIR }}/LICENSE_AND_ATTRIBUTION.txt
+            ${{ env.OUT_DIR }}/pack_release_manifest.json
+          retention-days: 30
+          if-no-files-found: error
